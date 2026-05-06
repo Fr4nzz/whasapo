@@ -113,11 +113,36 @@ Ask your AI assistant things like:
 | `get_messages` | Get messages, optionally filtered by chat |
 | `search_contacts` | Search contacts by name or phone number |
 
+## Agent-friendly CLI
+
+Whasapo also includes a read-only CLI for assistants and scripts that work
+better with shell commands than direct MCP tool calls:
+
+```bash
+whasapo cli doctor --json
+whasapo cli chats --json
+whasapo cli search "family group" --limit 20 --json
+whasapo cli messages --chat 120363xxx@g.us --limit 50 --json
+```
+
+The CLI reads the same local SQLite cache as the MCP server. It does not send
+messages. Keep `whasapo serve` running in your AI app or a terminal if you want
+the cache to stay fresh.
+
+Why use the CLI path for agents?
+
+- Works in AI environments where MCP tools are not visible or not supported.
+- Gives predictable stdout/JSON that is easy to parse, log, and test.
+- Avoids opening competing MCP stdio streams for cached read-only searches.
+- Uses fast local SQLite reads for message search and chat inspection.
+- Lets agents run broad searches first, then inspect only relevant chats.
+
 ## Commands
 
 ```
 whasapo pair        Link your WhatsApp account (QR code)
 whasapo serve       Start the MCP server (your AI app does this automatically)
+whasapo cli         Read cached chats/messages from the terminal
 whasapo status      Check if everything is working
 whasapo update      Update to the latest version
 whasapo uninstall   Remove whasapo completely

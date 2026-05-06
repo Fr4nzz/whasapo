@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -48,6 +49,8 @@ func main() {
 		cmdPair()
 	case "serve":
 		cmdServe()
+	case "cli":
+		cmdCLI(os.Args[2:])
 	case "status":
 		cmdStatus()
 	case "update":
@@ -71,6 +74,7 @@ func printUsage() {
 Usage:
   whasapo pair        Link your WhatsApp account (scan QR code)
   whasapo serve       Start the MCP server (used by Claude)
+  whasapo cli         Agent-friendly read-only CLI for cached chats/messages
   whasapo status      Check connection status
   whasapo update      Update to the latest version
   whasapo uninstall   Remove whasapo and clean up
@@ -78,6 +82,21 @@ Usage:
 
 Environment:
   WHASAPO_DB          Path to session database (default: ~/.whasapo/session.db)
+`)
+}
+
+func printCLIUsage() {
+	fmt.Fprintf(os.Stderr, `whasapo cli — read cached WhatsApp data without MCP
+
+Usage:
+  whasapo cli doctor [--json]
+  whasapo cli search <query> [--limit 50] [--json]
+  whasapo cli messages [--chat CHAT] [--query QUERY] [--limit 50] [--json]
+  whasapo cli chats [--json]
+
+Notes:
+  These commands read Whasapo's SQLite cache and do not send messages.
+  Run 'whasapo serve' in an AI app or terminal to keep the cache fresh.
 `)
 }
 
@@ -363,6 +382,211 @@ func cmdStatus() {
 	}
 	fmt.Println("Connection: OK")
 	client.Disconnect()
+}
+
+// --- cli command ---
+
+type cliOptions struct {
+	json  bool
+	chat  string
+	query string
+	limit int
+}
+
+func cmdCLI(args []string) {
+	if len(args) == 0 {
+		printCLIUsage()
+		os.Exit(1)
+	}
+
+	switch args[0] {
+	case "doctor":
+		opts, rest := parseCLIFlags(args[1:], "doctor")
+		if len(rest) != 0 {
+			fatal("unexpected arguments: %s", strings.Join(rest, " "))
+		}
+		cmdCLIDoctor(opts)
+	case "search":
+		opts, rest := parseCLIFlags(args[1:], "search")
+		if len(rest) == 0 {
+			fatal("usage: whasapo cli search <query> [--limit 50] [--json]")
+		}
+		opts.query = strings.Join(rest, " ")
+		cmdCLIMessages(opts)
+	case "messages":
+		opts, rest := parseCLIFlags(args[1:], "messages")
+		if len(rest) != 0 {
+			fatal("unexpected arguments: %s", strings.Join(rest, " "))
+		}
+		cmdCLIMessages(opts)
+	case "chats":
+		opts, rest := parseCLIFlags(args[1:], "chats")
+		if len(rest) != 0 {
+			fatal("unexpected arguments: %s", strings.Join(rest, " "))
+		}
+		cmdCLIChats(opts)
+	case "help", "--help", "-h":
+		printCLIUsage()
+	default:
+		fmt.Fprintf(os.Stderr, "Unknown cli command: %s\n\n", args[0])
+		printCLIUsage()
+		os.Exit(1)
+	}
+}
+
+func parseCLIFlags(args []string, name string) (cliOptions, []string) {
+	opts := cliOptions{limit: 50}
+	var rest []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch arg {
+		case "--json":
+			opts.json = true
+		case "--chat":
+			i++
+			if i >= len(args) {
+				fatal("--chat requires a value")
+			}
+			opts.chat = args[i]
+		case "--query":
+			i++
+			if i >= len(args) {
+				fatal("--query requires a value")
+			}
+			opts.query = args[i]
+		case "--limit", "-n":
+			i++
+			if i >= len(args) {
+				fatal("%s requires a value", arg)
+			}
+			if _, err := fmt.Sscanf(args[i], "%d", &opts.limit); err != nil {
+				fatal("%s requires an integer value", arg)
+			}
+		default:
+			if strings.HasPrefix(arg, "--limit=") {
+				if _, err := fmt.Sscanf(strings.TrimPrefix(arg, "--limit="), "%d", &opts.limit); err != nil {
+					fatal("--limit requires an integer value")
+				}
+				continue
+			}
+			if strings.HasPrefix(arg, "-") {
+				fatal("unknown flag: %s", arg)
+			}
+			rest = append(rest, arg)
+		}
+	}
+	if opts.limit <= 0 {
+		opts.limit = 50
+	}
+	if opts.limit > 500 {
+		opts.limit = 500
+	}
+	return opts, rest
+}
+
+func cmdCLIDoctor(opts cliOptions) {
+	dbPath := getDBPath()
+	info := map[string]interface{}{
+		"db":     dbPath,
+		"exists": false,
+	}
+	if st, err := os.Stat(dbPath); err == nil {
+		info["exists"] = true
+		info["size_bytes"] = st.Size()
+		info["modified"] = st.ModTime().Format(time.RFC3339)
+		info["modified_age_seconds"] = int(time.Since(st.ModTime()).Seconds())
+		db, err := sql.Open("sqlite", fmt.Sprintf("file:%s?mode=ro", dbPath))
+		if err == nil {
+			defer db.Close()
+			for _, table := range []string{"messages", "whatsmeow_contacts"} {
+				var count int
+				if err := db.QueryRow("SELECT COUNT(*) FROM " + table).Scan(&count); err == nil {
+					info[table] = count
+				}
+			}
+		} else {
+			info["error"] = err.Error()
+		}
+	}
+	if opts.json {
+		printJSON(info)
+		return
+	}
+	fmt.Printf("Database: %s\n", dbPath)
+	fmt.Printf("Exists: %v\n", info["exists"])
+	if info["exists"] == true {
+		fmt.Printf("Messages: %v\n", info["messages"])
+		fmt.Printf("Contacts: %v\n", info["whatsmeow_contacts"])
+		fmt.Printf("Modified: %v\n", info["modified"])
+	}
+}
+
+func cmdCLIMessages(opts cliOptions) {
+	client := mustCLIClient()
+	msgs := client.GetMessages(opts.chat, opts.query, opts.limit)
+	if opts.json {
+		printJSON(msgs)
+		return
+	}
+	for _, msg := range msgs {
+		fmt.Printf("%s | %s | %s | %s\n",
+			msg.Timestamp.Format("2006-01-02 15:04"),
+			msg.Chat,
+			displaySender(msg),
+			truncateText(strings.ReplaceAll(msg.Text, "\n", " "), 300),
+		)
+	}
+}
+
+func cmdCLIChats(opts cliOptions) {
+	client := mustCLIClient()
+	chats, err := client.GetChats(context.Background())
+	if err != nil {
+		fatal("failed to list chats: %v", err)
+	}
+	if opts.json {
+		printJSON(chats)
+		return
+	}
+	for _, chat := range chats {
+		fmt.Printf("%s | %s | %s\n", chat.LastTime, chat.JID, chat.Name)
+	}
+}
+
+func mustCLIClient() *whatsapp.Client {
+	client, err := whatsapp.NewClient(getDBPath())
+	if err != nil {
+		fatal("failed to open cache: %v", err)
+	}
+	return client
+}
+
+func displaySender(msg whatsapp.StoredMessage) string {
+	if msg.IsFromMe {
+		return "me"
+	}
+	if msg.PushName != "" {
+		return msg.PushName
+	}
+	if msg.Sender != "" {
+		return msg.Sender
+	}
+	return "them"
+}
+
+func truncateText(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "..."
+}
+
+func printJSON(v interface{}) {
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		fatal("failed to encode JSON: %v", err)
+	}
+	fmt.Println(string(data))
 }
 
 // --- uninstall command ---
