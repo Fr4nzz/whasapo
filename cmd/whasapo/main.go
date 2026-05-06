@@ -200,6 +200,8 @@ func cmdPair() {
 
 func cmdServe() {
 	dbPath := getDBPath()
+	releaseLock := acquireServeLock()
+	defer releaseLock()
 
 	var err error
 	wa, err = whatsapp.NewClient(dbPath)
@@ -324,6 +326,20 @@ func cmdServe() {
 		fmt.Fprintf(os.Stderr, "whasapo: server error: %v\n", err)
 		wa.Disconnect()
 		os.Exit(1)
+	}
+}
+
+func acquireServeLock() func() {
+	lockPath := filepath.Join(dataDir(), "serve.lock")
+	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "whasapo: another serve process is already running; close/restart your AI app or remove stale lock %s\n", lockPath)
+		os.Exit(1)
+	}
+	fmt.Fprintf(lock, "%d\n", os.Getpid())
+	lock.Close()
+	return func() {
+		os.Remove(lockPath)
 	}
 }
 
